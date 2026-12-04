@@ -23,6 +23,21 @@ local setup={{1900,1960,0x8000,0x8000},{2220,2280,0x8000,0x8000},{2560,2620,0x06
  {2900,2960,0xf900,0xf300},{3240,3300,0x8000,0x6600},{3780,3840,0x7a00,0xf200},
  {4210,4270,0x7a00,0xf200},{5010,5070,0x8b00,0xf200}}
 local frame,lasthash,cycle=0,nil,0
+local keys={}
+for tag,port in pairs(m.ioport.ports)do
+ for name,field in pairs(port.fields)do
+  if tag==":KEYS" or tag:match("^:EXKEY") then keys[name]=field end
+ end
+end
+-- Frames after the DanaRun tap: EmuDesk ^Z -> EmuCON, then "ls" on drive C.
+local typed={}
+local function hold(at,name,len)
+ assert(keys[name],"Unmapped "..name)
+ typed[at]=typed[at]or{};table.insert(typed[at],{name,1})
+ typed[at+len]=typed[at+len]or{};table.insert(typed[at+len],{name,0})
+end
+hold(1500,"Left ctrl",20);hold(1506,"Z",6)
+hold(2100,"L",5);hold(2115,"S",5);hold(2130,"Return",5)
 local homeat,tapat,launched=5600,nil,nil
 local uart,vec="",nil
 local function framebuffer()
@@ -92,9 +107,15 @@ emu.register_frame_done(function()
   local v=bus:read_u32(0x80)
   if v~=vec then say(string.format("F=%d VEC80=%08X PC=%08X",frame,v,cpu.state.CURPC.value));vec=v end
  end
+ if launched and typed[frame-launched] then
+  for _,e in ipairs(typed[frame-launched])do
+   if e[2]==1 then keys[e[1]]:set_value(1) else keys[e[1]]:clear_value() end
+   say(string.format("F=%d KEY %s %d",frame,e[1],e[2]))
+  end
+ end
  if launched and (frame-launched)%50==0 then capture("periodic") end
  if launched and (frame-launched)%500==0 then say(string.format("F=%d ALIVE PC=%08X SR=%04X",frame,cpu.state.CURPC.value,cpu.state.SR.value)) end
- if (launched and frame>=launched+7000) or (not launched and not tapat and not homeat and frame>5600) then
+ if (launched and frame>=launched+3000) or (not launched and not tapat and not homeat and frame>5600) then
   capture("final");if #uart>0 then say("UART "..uart) end;say("END");m:exit()
  end
 end)
