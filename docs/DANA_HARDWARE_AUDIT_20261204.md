@@ -37,7 +37,7 @@ A1–A4 no figuran como pendientes en el cierre H8-E. A2–A4 sí constaban en l
 
 CPU/VZ en las rutas usadas, SDRAM 8/16 MiB, NOR 4/8 MiB, LCD 560×160 1/2/4 bpp, teclado 81/81, lápiz, dos SD en modo SPI, UART1/2, USB host (impresión), RTC y watchdog.
 
-Las pruebas «PASS» citadas son las registradas en T; en Vontar solo se ha acreditado hasta ahora validación y arranque a «Setup 1 of 4».
+Las pruebas «PASS» citadas son las registradas en T; en Vontar se ha acreditado validación, arranque y la prueba `palm_uk15_keyboard_native.lua` (08:34, rc=0): AlphaWord, escritura, edición y regreso al lanzador.
 
 ## Orden sugerido
 
