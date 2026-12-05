@@ -5,7 +5,15 @@ set -uo pipefail
 D=/home/spc/projects/dana; R=$D/DANA-emu; OUT=$D/speed/out_$(date +%Y%m%d_%H%M); mkdir -p "$OUT"
 export DISPLAY="${DISPLAY:-:0}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 [[ -n "${XAUTHORITY:-}" || ! -f $HOME/.Xauthority ]] || export XAUTHORITY=$HOME/.Xauthority
-eval "$(grep -hE '^[[:space:]]*export (DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|WAYLAND_DISPLAY)=' $D/test_boot.sh 2>/dev/null)"
+# Pick an X authority that really opens the display; abort instead of hanging.
+command -v xset >/dev/null || { echo "ERROR: xset not available for display check" >&2; exit 1; }
+ok=
+for a in "${XAUTHORITY:-}" "$HOME/.Xauthority" "$XDG_RUNTIME_DIR/gdm/Xauthority" \
+ $(for e in /proc/[0-9]*/environ; do [[ -O $e && -r $e ]] && tr '\0' '\n' <"$e" 2>/dev/null | sed -n 's/^XAUTHORITY=//p'; done | sort -u); do
+ [[ -n "$a" && -r "$a" ]] || continue
+ if XAUTHORITY="$a" timeout 5 xset q >/dev/null 2>&1; then export XAUTHORITY="$a"; ok=1; break; fi
+done
+[[ $ok ]] || { echo "ERROR: no usable X authority for DISPLAY=$DISPLAY" >&2; exit 1; }
 SD=$(ls -td $D/danarun/out_* | head -1)
 host(){ echo "$1 $(date +%T) load=$(cut -d' ' -f1-3 /proc/loadavg) khz=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | tr '\n' ' ') gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null) mC=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"; }
 { echo "DISPLAY=$DISPLAY nproc=$(nproc) SD=$SD"; host idle; ps -eo pcpu,comm --sort=-pcpu | head -6; } > "$OUT/host.txt"
@@ -13,7 +21,7 @@ run(){
   local n=$1; shift; mkdir -p "$OUT/$n/nvram"
   [[ -d $R/runtime/diag/nvram ]] && cp -r $R/runtime/diag/nvram/. "$OUT/$n/nvram/"
   ( sleep 60; host "$n-60s"; ps -eo pcpu,comm --sort=-pcpu | head -6 ) >> "$OUT/host.txt" & local w=$!
-  DANA_REPO_ROOT=$R DANA_LCD_DUMP_DIR="$OUT/$n" timeout 600 $R/tools/run-palm-uk15.sh -skip_gameinfo -nowriteconfig \
+  DANA_REPO_ROOT=$R DANA_LCD_DUMP_DIR="$OUT/$n" timeout -k 10 600 $R/tools/run-palm-uk15.sh -skip_gameinfo -nowriteconfig \
     -nvram_directory "$OUT/$n/nvram" -sd1 "$SD/DANAPALM.img" -sd2 "$SD/DANATOS.img" \
     -autoboot_script $R/tests/palm_uk15_danarun_boot.lua -autoboot_delay 0 "$@" > "$OUT/$n/run.log" 2>&1
   echo "rc=$?" >> "$OUT/$n/run.log"; kill $w 2>/dev/null
