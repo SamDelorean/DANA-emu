@@ -112,6 +112,45 @@ void alphasdana_state::rtc_sync_from_host()
     auto const &now=host.local_time;
     m_rtc_time=(u32(now.hour)<<24)|(u32(now.minute)<<16)|u32(now.second);
     m_rtc_initialized=true;
+    rtc_host_rebase();
+}
+bool alphasdana_state::rtc_host_clock()
+{
+    ioport_port *const port=ioport("RTC_HOST");
+    return port && (port->read()&1);
+}
+// Offset between the guest RTC (DAYR days + RTCTIME) and the host clock.
+void alphasdana_state::rtc_host_rebase()
+{
+    system_time host;machine().current_datetime(host);
+    s64 const guest=s64(m_rtc_day)*86400+((m_rtc_time>>24)&31)*3600+((m_rtc_time>>16)&63)*60+(m_rtc_time&63);
+    m_rtc_host_offset=guest-s64(host.time);
+}
+void alphasdana_state::rtc_second()
+{
+    unsigned sec=(m_rtc_time&63)+1,min=(m_rtc_time>>16)&63,hour=(m_rtc_time>>24)&31;
+    m_rtc_isr|=0x10;
+    if(sec>=60)
+    {
+        sec=0;++min;m_rtc_isr|=2;
+        if(m_stopwatch_active)
+        {
+            m_stopwatch=(m_stopwatch-1)&63;
+            if(m_stopwatch==63){m_stopwatch_active=false;m_rtc_isr|=1;}
+        }
+        else if(m_stopwatch==63 && (m_rtc_ien&1))m_rtc_isr|=1;
+        if(min>=60)
+        {
+            min=0;++hour;m_rtc_isr|=0x20;
+            if(hour>=24)
+            {
+                hour=0;m_rtc_day=(m_rtc_day+1)&511;m_rtc_isr|=8;
+                if(!m_rtc_day)m_rtc_host_offset-=s64(512)*86400;
+            }
+        }
+    }
+    m_rtc_time=(hour<<24)|(min<<16)|sec;m_rtc_last_tick=m_rtc_time;
+    if(m_rtc_time==m_rtc_alarm && m_rtc_day==m_rtc_day_alarm)m_rtc_isr|=4;
 }
 TIMER_CALLBACK_MEMBER(alphasdana_state::rtc_tick)
 {
@@ -128,25 +167,16 @@ TIMER_CALLBACK_MEMBER(alphasdana_state::rtc_tick)
     }
     if(m_rtc_control&0x80)
     {
-        unsigned sec=(m_rtc_time&63)+1,min=(m_rtc_time>>16)&63,hour=(m_rtc_time>>24)&31;
-        m_rtc_isr|=0x10;
-        if(sec>=60)
+        if(rtc_host_clock())
         {
-            sec=0;++min;m_rtc_isr|=2;
-            if(m_stopwatch_active)
-            {
-                m_stopwatch=(m_stopwatch-1)&63;
-                if(m_stopwatch==63){m_stopwatch_active=false;m_rtc_isr|=1;}
-            }
-            else if(m_stopwatch==63 && (m_rtc_ien&1))m_rtc_isr|=1;
-            if(min>=60)
-            {
-                min=0;++hour;m_rtc_isr|=0x20;
-                if(hour>=24){hour=0;m_rtc_day=(m_rtc_day+1)&511;m_rtc_isr|=8;}
-            }
+            // Catch up with the host clock; never run ahead of it.
+            system_time host;machine().current_datetime(host);
+            s64 const guest=s64(m_rtc_day)*86400+((m_rtc_time>>24)&31)*3600+((m_rtc_time>>16)&63)*60+(m_rtc_time&63);
+            s64 behind=s64(host.time)+m_rtc_host_offset-guest;
+            if(behind>86400){m_rtc_host_offset-=behind-86400;behind=86400;}
+            while(behind-->0)rtc_second();
         }
-        m_rtc_time=(hour<<24)|(min<<16)|sec;m_rtc_last_tick=m_rtc_time;
-        if(m_rtc_time==m_rtc_alarm && m_rtc_day==m_rtc_day_alarm)m_rtc_isr|=4;
+        else rtc_second();
     }
     rtc_update_irq();
 }
@@ -176,6 +206,7 @@ void alphasdana_state::rtc_time_w(offs_t offset,u16 data,u16 mem_mask)
     unsigned const shift=offset?0:16;u32 const mask=u32(mem_mask)<<shift;
     m_rtc_time=((m_rtc_time&~mask)|(u32(data&mem_mask)<<shift))&rtc_time_mask;
     m_rtc_last_tick=m_rtc_time;
+    rtc_host_rebase();
 }
 void alphasdana_state::rtc_alarm_w(offs_t offset,u16 data,u16 mem_mask)
 {
@@ -183,7 +214,7 @@ void alphasdana_state::rtc_alarm_w(offs_t offset,u16 data,u16 mem_mask)
     m_rtc_alarm=((m_rtc_alarm&~mask)|(u32(data&mem_mask)<<shift))&rtc_time_mask;
 }
 void alphasdana_state::rtc_day_w(offs_t,u16 data,u16 mem_mask)
-{m_rtc_day=((m_rtc_day&~mem_mask)|(data&mem_mask))&511;}
+{m_rtc_day=((m_rtc_day&~mem_mask)|(data&mem_mask))&511;rtc_host_rebase();}
 void alphasdana_state::rtc_day_alarm_w(offs_t,u16 data,u16 mem_mask)
 {m_rtc_day_alarm=((m_rtc_day_alarm&~mem_mask)|(data&mem_mask))&511;}
 void alphasdana_state::rtc_control_w(offs_t,u16 data,u16 mem_mask)
