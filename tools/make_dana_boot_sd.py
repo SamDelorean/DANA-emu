@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Build a 64 MiB MBR/FAT16 raw SD image (8.3 names only, stdlib only).
 usage: make_dana_boot_sd.py OUT.img LABEL [SRC=/CARD/PATH ...]"""
-import struct, sys
+import os, struct, sys
 
-SEC, TOTAL, START, SPC, ROOTENT, FATSZ = 512, 131072, 2048, 4, 512, 128
+# DANA_SD_MIB: card size in MiB (default 64). A smaller card makes test images
+# quicker to build, copy and check; it no longer affects SD write speed.
+SEC, START, SPC, ROOTENT = 512, 2048, 4, 512
+TOTAL = int(os.environ.get("DANA_SD_MIB", "64")) * 2048
+FATSZ = 128 if TOTAL == 131072 else ((TOTAL // SPC + 2) * 2 + SEC - 1) // SEC
 PSIZE = TOTAL - START
 ROOTSEC = ROOTENT * 32 // SEC
 DATA = 1 + 2 * FATSZ + ROOTSEC          # first data sector inside partition
