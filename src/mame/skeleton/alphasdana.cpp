@@ -4,6 +4,7 @@
 #include "emu.h"
 
 #include <algorithm>
+#include <ctime>
 #include "dana_vz_uart.h"
 #include "dana_nor_flash.h"
 #include "machine/intelfsh.h"

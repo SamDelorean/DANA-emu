@@ -122,9 +122,10 @@ bool alphasdana_state::rtc_host_clock()
 // Offset between the guest RTC (DAYR days + RTCTIME) and the host clock.
 void alphasdana_state::rtc_host_rebase()
 {
-    system_time host;machine().current_datetime(host);
+    // Wall clock: machine().current_datetime() is host time at start plus
+    // EMULATED elapsed time, which falls behind when emulation is slow.
     s64 const guest=s64(m_rtc_day)*86400+((m_rtc_time>>24)&31)*3600+((m_rtc_time>>16)&63)*60+(m_rtc_time&63);
-    m_rtc_host_offset=guest-s64(host.time);
+    m_rtc_host_offset=guest-s64(std::time(nullptr));
 }
 void alphasdana_state::rtc_second()
 {
@@ -170,9 +171,8 @@ TIMER_CALLBACK_MEMBER(alphasdana_state::rtc_tick)
         if(rtc_host_clock())
         {
             // Catch up with the host clock; never run ahead of it.
-            system_time host;machine().current_datetime(host);
             s64 const guest=s64(m_rtc_day)*86400+((m_rtc_time>>24)&31)*3600+((m_rtc_time>>16)&63)*60+(m_rtc_time&63);
-            s64 behind=s64(host.time)+m_rtc_host_offset-guest;
+            s64 behind=s64(std::time(nullptr))+m_rtc_host_offset-guest;
             if(behind>86400){m_rtc_host_offset-=behind-86400;behind=86400;}
             while(behind-->0)rtc_second();
         }
