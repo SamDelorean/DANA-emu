@@ -2,6 +2,9 @@
 // copyright-holders:DANA-emu contributors
 
 #include "emu.h"
+
+#include <algorithm>
+#include <ctime>
 #include "dana_vz_uart.h"
 #include "dana_nor_flash.h"
 #include "machine/intelfsh.h"
@@ -377,6 +380,9 @@ private:
     u16 calendar_format_word(u32 index, u16 data, u16 mem_mask);
     u32 rtc_host_seconds();
     void rtc_sync_from_host();
+    bool rtc_host_clock();
+    void rtc_host_rebase();
+    void rtc_second();
     void rtc_time_w(offs_t offset, u16 data, u16 mem_mask);
     u16 rtc_alarm_r(offs_t offset) { return u16(m_rtc_alarm >> (offset ? 0 : 16)); }
     void rtc_alarm_w(offs_t offset, u16 data, u16 mem_mask);
@@ -631,7 +637,8 @@ private:
     bool m_physical_boot=false, m_physical_blocked=false;
     bool m_bootstrap_mode=false; // VZ silicon EMUBRK asserted during reset
     u8 m_bootstrap_ibuff[32]={}; // 0x00FFFFC0 on-chip 32-byte buffer
-    u8 m_scr=0x1c, m_flash_sha1[20]={};
+    static constexpr u32 uk15_image_size=0x5d0000;
+    u8 m_scr=0x1c, m_flash_sha1[20]={}, m_flash_core_sha1[20]={};
     u16 m_cs_base[4]={}, m_cs_select[4]={};
     u16 m_cs_upper=0, m_cs_control[3]={}, m_emucs=0;
     u16 m_dram[4]={};
@@ -750,6 +757,7 @@ private:
     s32 m_rtc_offset_seconds=0;
     u32 m_calendar_store=0, m_calendar_hours=0;
     u8 m_calendar_phase=0;
+    s64 m_rtc_host_offset=0;
     u16 m_rtc_day=0, m_rtc_day_alarm=0, m_rtc_control=0x0080, m_rtc_ien=0, m_rtc_isr=0;
     u16 m_pwm2_control=0,m_pwm2_period=0,m_pwm2_width=0,m_pwm2_count=0;
     bool m_pwm2_high=false;
@@ -875,7 +883,7 @@ void alphasdana_state::machine_start()
     save_item(NAME(m_rtc_alarm));
     save_item(NAME(m_rtc_offset_seconds));
     save_item(NAME(m_rtc_last_tick));
-    save_item(NAME(m_rtc_day));
+    save_item(NAME(m_rtc_day)); save_item(NAME(m_rtc_host_offset));
     save_item(NAME(m_rtc_day_alarm));
     save_item(NAME(m_rtc_control));
     save_item(NAME(m_rtc_ien));
@@ -960,7 +968,7 @@ void alphasdana_state::machine_start()
     save_item(NAME(m_pwmr));
     save_item(NAME(m_physical_boot)); save_item(NAME(m_physical_blocked));
     save_item(NAME(m_bootstrap_mode)); save_item(NAME(m_bootstrap_ibuff));
-    save_item(NAME(m_scr)); save_item(NAME(m_flash_sha1));
+    save_item(NAME(m_scr)); save_item(NAME(m_flash_sha1)); save_item(NAME(m_flash_core_sha1));
     save_item(NAME(m_cs_base)); save_item(NAME(m_cs_select));
     save_item(NAME(m_cs_upper)); save_item(NAME(m_cs_control));
     save_item(NAME(m_emucs)); save_item(NAME(m_dram));
@@ -1224,6 +1232,15 @@ DEVICE_IMAGE_LOAD_MEMBER(alphasdana_state::firmware_load)
         return std::make_pair(image_error::INVALIDIMAGE,std::string("Expected raw Flash bytes with original aligned vectors at offset zero"));
     auto const hash=util::sha1_creator::simple(rom,size);
     std::copy(std::begin(hash.m_raw),std::end(hash.m_raw),std::begin(m_flash_sha1));
+    // Firmware identity for guest-policy presets: an original UK1.5 image padded
+    // with erased (0xFF) bytes to a larger physical Flash is the same firmware.
+    std::copy(std::begin(m_flash_sha1),std::end(m_flash_sha1),std::begin(m_flash_core_sha1));
+    if (size>uk15_image_size && std::all_of(rom+uk15_image_size,rom+size,[](u8 b) { return b==0xff; }))
+    {
+        auto const core=util::sha1_creator::simple(rom,uk15_image_size);
+        std::copy(std::begin(core.m_raw),std::end(core.m_raw),std::begin(m_flash_core_sha1));
+        logerror("DANA_PHYSICAL_IMAGE_CORE bytes=%u sha1=%s erased_tail=%u\n",uk15_image_size,core.as_string(),size-uk15_image_size);
+    }
     logerror("DANA_PHYSICAL_IMAGE bytes=%u sha1=%s read_only=1 topology=linear_array_unqualified\n",size,hash.as_string());
     if (size & (size-1))
         logerror("DANA_PHYSICAL_COVERAGE classification=UPDATER_DERIVED_RESET_EXPERIMENT supplied=00000000-%08x unknown_tail=BLOCKED reset_decode_window=01000000 geometry=UNQUALIFIED\n",size-1);
@@ -2498,7 +2515,7 @@ u16 alphasdana_state::calendar_format_word(u32 index, u16 data, u16 mem_mask)
         0x7a,0xb2,0x17,0x0a,0xce,0xde,0xcf,0xd2,0x74,0x18};
     u32 const pc=u32(m_maincpu->state_int(STATE_GENPCBASE));
     if (pc==0x10015c84 && data==0xfeed && index<=0x3fff00
-        && !std::memcmp(m_flash_sha1,uk15_sha1,sizeof(uk15_sha1)))
+        && !std::memcmp(m_flash_core_sha1,uk15_sha1,sizeof(uk15_sha1)))
     {
         // The real formatter just cleared all 256 header bytes. Merely
         // finding the factory date in a valid/persisted store is NOT enough.
@@ -3427,6 +3444,13 @@ static INPUT_PORTS_START(alphasdana)
     PORT_CONFNAME(1,0,"NOR storage session (restart to change)")
     PORT_CONFSETTING(0,"Reference only / programming supply off")
     PORT_CONFSETTING(1,"Writable working copy in selected NVRAM directory")
+    // Opt-in: the RTC advances with the host clock instead of emulated CLK32
+    // time, so an emulator running slower than real time keeps the host time.
+    // Guest writes to RTCTIME/DAYR are kept as an offset from the host clock.
+    PORT_START("RTC_HOST")
+    PORT_CONFNAME(1,0,"RTC time source")
+    PORT_CONFSETTING(0,"CLK32 (host time seeds power-on only)")
+    PORT_CONFSETTING(1,"Host clock (guest writes kept as an offset)")
     PORT_START("NOR_VPP")
     PORT_CONFNAME(3,1,"Virtual NOR programming supply (working session)") PORT_CHANGED_MEMBER(DEVICE_SELF,FUNC(alphasdana_state::nor_pin_changed),0)
     PORT_CONFSETTING(0,"Low / M28 lockout; M29 boot protection") PORT_CONFSETTING(1,"VDD 3 V") PORT_CONFSETTING(2,"VPP 12 V")

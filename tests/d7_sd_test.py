@@ -208,16 +208,18 @@ static_assert(check(),"production GPIO direction/selection, dual power/CS, indep
 
     def test_15_d75_write_commit_order_and_snapshot_quarantine(self):
         write=function(self.image,'bool write_sector(')
-        required=['write_protected()','fingerprint(before','util::write_at','error || actual!=512',
+        # Per-64 KiB chunk guard: check the chunk before writing, commit,
+        # flush, read back, then require the predicted chunk hash.
+        required=['write_protected()','chunk_hash(index,before','util::write_at','error || actual!=512',
                   'image_core_file().flush()','util::read_at','std::memcmp(verified,data,512)',
-                  'fingerprint(after)','std::memcmp(after,expected,20)','std::copy(std::begin(after)','return true']
+                  'chunk_hash(index,after)','after!=expected','m_chunks[index]=after','return true']
         positions=[write.index(part) for part in required]
         self.assertEqual(positions,sorted(positions))
         self.assertIn('m_io_fault=true',function(self.image,'bool fail_write('))
         self.assertNotIn('save_item(NAME(m_io_fault))',self.image)
         self.assertIn('m_saved_writable!=(m_bound && !write_protected())',self.image)
         self.assertIn('std::copy_n(replacement,512',self.image)
-        self.assertIn('m_io_fault',function(self.image,'void check_media()'))
+        self.assertIn('m_io_fault',function(self.image,'void check_media('))
 
     def test_16_d75_independent_safe_defaults_and_partial_abort(self):
         for mask in ('0x01','0x02'):

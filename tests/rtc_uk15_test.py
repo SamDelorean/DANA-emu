@@ -66,7 +66,11 @@ class RTCAuthenticTest(unittest.TestCase):
             "u16 rtc_time_r(",
             "u32 alphasdana_state::rtc_host_seconds()",
             "void alphasdana_state::rtc_sync_from_host()",
+            "bool alphasdana_state::rtc_host_clock()",
+            "void alphasdana_state::rtc_host_rebase()",
+            "void alphasdana_state::rtc_second()",
             "void alphasdana_state::rtc_time_w(",
+            "void alphasdana_state::rtc_day_w(",
             "void alphasdana_state::rtc_control_w(",
             "void alphasdana_state::rtc_ien_w(",
             "void alphasdana_state::rtc_isr_w(",
@@ -79,10 +83,14 @@ class RTCAuthenticTest(unittest.TestCase):
         extracted = extracted.replace("static constexpr bool rtc_time_valid(", "constexpr bool Model::rtc_time_valid(")
         extracted = extracted.replace("u16 rtc_time_r(", "u16 Model::rtc_time_r(")
         extracted = extracted.replace("TIMER_CALLBACK_MEMBER(Model::rtc_tick)", "void Model::rtc_tick()")
+        # RTC_HOST mode reads the wall clock; the fixture drives it explicitly.
+        extracted = extracted.replace("std::time(nullptr)", "fake_wall_clock")
         cpp = r"""
 #include <cstdint>
 using u8=std::uint8_t;using u16=std::uint16_t;using u32=std::uint32_t;
-using s32=std::int32_t;
+using s32=std::int32_t;using s64=std::int64_t;
+static s64 fake_wall_clock=1700000000;
+struct ioport_port {u32 value=0; u32 read() {return value;}};
 using offs_t=unsigned;
 struct system_time {
  struct {u8 hour=0,minute=0,second=0;} local_time;
@@ -105,6 +113,9 @@ struct Model {
     HostMachine &machine() {return host;}
     u32 m_rtc_time=0,m_rtc_last_tick=0,m_pending=0,m_rtc_alarm=0;
     s32 m_rtc_offset_seconds=0;
+    s64 m_rtc_host_offset=0;
+    ioport_port rtc_host_port;
+    ioport_port *ioport(const char *) {return &rtc_host_port;}
     u16 m_rtc_day=0,m_rtc_day_alarm=0,m_rtc_control=0x0080,m_rtc_ien=0,m_rtc_isr=0;
     bool m_rtc_initialized=false,m_stopwatch_active=false;
     u16 m_watchdog=0,m_stopwatch=63;
@@ -113,8 +124,12 @@ struct Model {
     const char* error="";
     u32 rtc_host_seconds();
     void rtc_sync_from_host();
+    bool rtc_host_clock();
+    void rtc_host_rebase();
+    void rtc_second();
     u16 rtc_time_r(offs_t);
     void rtc_time_w(offs_t,u16,u16);
+    void rtc_day_w(offs_t,u16,u16);
     void rtc_control_w(offs_t,u16,u16);
     void rtc_ien_w(offs_t,u16,u16);
     void rtc_isr_w(offs_t,u16,u16);
@@ -186,6 +201,25 @@ int main() {
  midnight.rtc_tick();
  if(midnight.m_rtc_time!=0 || midnight.m_rtc_day!=1
     || !(midnight.m_rtc_isr&0x8)) return 19;
+ // RTC_HOST: the RTC follows the wall clock, keeps guest writes as an
+ // offset, catches up when emulation is slow and never runs ahead.
+ Model wall;
+ wall.rtc_host_port.value=1;
+ wall.rtc_control_w(0,0x0080,0xffff);
+ wall.rtc_day_w(0,3,0xffff);
+ wall.rtc_time_w(0,0x0a00,0xffff);
+ wall.rtc_time_w(1,0x0000,0xffff);
+ fake_wall_clock+=5;
+ wall.rtc_tick();
+ if(wall.m_rtc_time!=0x0a000005 || wall.m_rtc_day!=3) return 20;
+ wall.rtc_tick();wall.rtc_tick();
+ if(wall.m_rtc_time!=0x0a000005) return 21;
+ fake_wall_clock+=3600;
+ wall.rtc_tick();
+ if(wall.m_rtc_time!=0x0b000005 || !(wall.m_rtc_isr&0x20)) return 22;
+ fake_wall_clock+=10*86400;
+ wall.rtc_tick();
+ if(wall.m_rtc_day!=4 || wall.m_rtc_time!=0x0b000005) return 23;
  return 0;
 }
 """
