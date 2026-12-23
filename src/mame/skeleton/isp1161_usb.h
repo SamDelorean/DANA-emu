@@ -14,10 +14,13 @@ using byte=std::uint8_t;
 using word=std::uint16_t;
 
 // Explicitly attached downstream function. kind=1 printer, kind=2 diagnostic
-// loopback (bulk, interrupt and ISO). This is never the Dana upstream identity.
+// loopback (bulk, interrupt and ISO), kind=3 printer with IPP over USB: class 7
+// interface whose alternate setting 1 (protocol 4) carries HTTP both ways.
+// This is never the Dana upstream identity.
 struct usb_function {
     byte kind=0,address=0,configuration=0,pending_address=0;
     byte pending_configuration=0xff;
+    byte alternate=0;
     byte control_direction=0,control_pending=0,control_stall=0,fault_status=0,fault_count=0;
     byte toggle_in[16]={},toggle_out[16]={},halt_in[16]={},halt_out[16]={};
     byte control[512]={},loopback[4][1024]={};
@@ -45,15 +48,20 @@ struct usb_function {
             7,5,1,2,64,0,0,7,5,0x81,2,64,0,0,
             7,5,2,3,8,0,1,7,5,0x82,3,8,0,1,
             7,5,3,1,0xff,3,1,7,5,0x83,1,0xff,3,1};
+        static constexpr byte ipp_config[]={
+            9,2,55,0,1,1,0,0x80,25,9,4,0,0,2,7,1,2,0,
+            7,5,1,2,64,0,0,7,5,0x82,2,64,0,0,9,4,0,1,2,7,1,4,0,
+            7,5,3,2,64,0,0,7,5,0x84,2,64,0,0};
         if(type==1)response(device,sizeof(device),requested);
         else if(type==2) {
             if(kind==1)response(printer_config,sizeof(printer_config),requested);
+            else if(kind==3)response(ipp_config,sizeof(ipp_config),requested);
             else response(loop_config,sizeof(loop_config),requested);
         } else if(type==3) {
             if(!index) {
                 byte const languages[]={4,3,9,4};response(languages,4,requested);
             } else {
-                char const *s=index==1?"DANA-emu":kind==1?"Virtual USB Printer":"USB packet loopback";
+                char const *s=index==1?"DANA-emu":kind==2?"USB packet loopback":"Virtual USB Printer";
                 unsigned const n=unsigned(std::strlen(s));
                 control[0]=byte(2+2*n);control[1]=3;
                 for(unsigned i=0;i<n;++i){control[2+2*i]=byte(s[i]);control[3+2*i]=0;}
@@ -83,14 +91,19 @@ struct usb_function {
                     ((index&0x80)?toggle_in[index&15]:toggle_out[index&15])=0;
                 } else control_stall=1;
                 break;
-            case 10:control[0]=0;control_size=word(std::min<unsigned>(1,control_expected));break;
-            case 11:if(value)control_stall=1;break;
+            case 10:control[0]=alternate;control_size=word(std::min<unsigned>(1,control_expected));break;
+            case 11:if(index||value>(kind==3?1U:0U)){control_stall=1;break;}
+                alternate=byte(value);
+                for(unsigned i=1;i<16;++i)toggle_in[i]=toggle_out[i]=halt_in[i]=halt_out[i]=0;
+                break;
             default:control_stall=1;break;
             }
-        } else if(type==0x20&&kind==1) {
+        } else if(type==0x20&&(kind==1||kind==3)) {
             if(request==0) {
-                static constexpr char id[]="MFG:DANA-emu;MDL:Virtual USB Printer;CMD:PCL,POSTSCRIPT;CLS:PRINTER;";
-                unsigned const n=sizeof(id)-1;
+                static constexpr char languages[]="MFG:DANA-emu;MDL:Virtual USB Printer;CMD:PCL,POSTSCRIPT;CLS:PRINTER;";
+                static constexpr char ipp[]="MFG:DANA-emu;MDL:Virtual IPP Printer;CLS:PRINTER;";
+                char const *const id=kind==3?ipp:languages;
+                unsigned const n=unsigned(std::strlen(id));
                 control[0]=byte((n+2)>>8);control[1]=byte(n+2);
                 std::copy_n(reinterpret_cast<byte const *>(id),n,control+2);
                 control_size=word(std::min<unsigned>(n+2,control_expected));
@@ -105,6 +118,11 @@ struct usb_function {
     }
     template<class Print>
     reply transfer(transaction const &tx,byte const *out,byte *in,word count,Print&& print) {
+        return transfer(tx,out,in,count,print,[](byte *,word){return word(0);});
+    }
+    // answer(buffer,size): what an IPP printer sends back; 0 = nothing yet (NAK).
+    template<class Print,class Answer>
+    reply transfer(transaction const &tx,byte const *out,byte *in,word count,Print&& print,Answer&& answer) {
         ++packets;
         if(!kind||tx.address!=address)return {handshake::timeout,0};
         unsigned const ep=tx.endpoint;
@@ -123,7 +141,7 @@ struct usb_function {
                 control_cursor+=n;toggle_in[0]^=1;
                 if(!control_direction) {
                     address=pending_address;control_pending=0;
-                    if(pending_configuration!=0xff){configuration=pending_configuration;
+                    if(pending_configuration!=0xff){configuration=pending_configuration;alternate=0;
                         for(unsigned i=1;i<16;++i)toggle_in[i]=toggle_out[i]=halt_in[i]=halt_out[i]=0;}
                 }
                 return {handshake::ack,n};
@@ -138,10 +156,22 @@ struct usb_function {
         bool const input=tx.direction==pid::in;
         if((input?halt_in[ep]:halt_out[ep]))return {handshake::stall,0};
         if(kind==1&&(ep!=(input?2U:1U)||tx.isochronous))return {handshake::stall,0};
+        if(kind==3&&(ep!=(input?2U:1U)+2U*alternate||tx.isochronous))return {handshake::stall,0};
         if(kind==2&&(ep>3||tx.isochronous!=(ep==3)))return {handshake::stall,0};
         byte &toggle=input?toggle_in[ep]:toggle_out[ep];
         if(!tx.isochronous&&tx.toggle!=bool(toggle))
             return {input?handshake::toggle_mismatch:handshake::ack,input?word(0):count};
+        if(kind==3) {
+            if(input) {
+                word const n=answer(in,count);
+                if(!n)return {handshake::nak,0};
+                toggle^=1;
+                return {handshake::ack,n};
+            }
+            for(unsigned i=0;i<count;++i)print(out[i]);
+            accepted_bytes+=count;toggle^=1;
+            return {handshake::ack,count};
+        }
         byte *const channel=loopback[ep];
         word &available=loopback_size[ep];
         if(input) {

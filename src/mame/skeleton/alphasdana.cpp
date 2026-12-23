@@ -11,6 +11,7 @@
 #include "isp1161_ptd.h"
 #include "isp1161_usb.h"
 #include "isp1161_link.h"
+#include "imagedev/bitbngr.h"
 #include "imagedev/printer.h"
 #include "vz328_bootstrap.h"
 #include "cpu/m68000/m68000.h"
@@ -80,6 +81,7 @@ public:
         , m_boot_memory(*this, "boot_memory")
         , m_sd(*this, "sd%u", 0U)
         , m_usb_printer(*this, "usbprinter%u", 0U)
+        , m_usb_ipp(*this, "usbipp")
         , m_usb_link(*this, "usbcomputer")
         , m_sd_irq(*this, "SDIRQ")
         , m_nor_profile(*this, "NOR_PROFILE")
@@ -586,6 +588,7 @@ private:
     memory_view m_boot_memory;
     required_device_array<dana_sd_image_device,2> m_sd;
     required_device_array<printer_image_device,2> m_usb_printer;
+    required_device<bitbanger_device> m_usb_ipp;
     required_device<dana_usb_link_device> m_usb_link;
     required_ioport m_sd_irq;
     required_ioport m_nor_profile;
@@ -988,6 +991,7 @@ void alphasdana_state::machine_start()
     {
         save_item(NAME(m_isp_function[i].kind),i);
         save_item(NAME(m_isp_function[i].address),i);
+        save_item(NAME(m_isp_function[i].alternate),i);
         save_item(NAME(m_isp_function[i].configuration),i);
         save_item(NAME(m_isp_function[i].pending_address),i);
         save_item(NAME(m_isp_function[i].pending_configuration),i);
@@ -3280,6 +3284,8 @@ void alphasdana_state::alphasdana(machine_config &config)
     DANA_NOR_SOCKET(config,m_nor);
     PRINTER(config,m_usb_printer[0]);
     PRINTER(config,m_usb_printer[1]);
+    // Printer with IPP over USB: -bitb3 socket.HOST:PORT (an IPP server).
+    BITBANGER(config,m_usb_ipp,0);
     DANA_USB_LINK(config,m_usb_link);
     DANA_SD_IMAGE(config,m_sd[0]).set_slot(0);
     DANA_SD_IMAGE(config,m_sd[1]).set_slot(1);

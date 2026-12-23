@@ -227,6 +227,7 @@ void alphasdana_state::isp1161_root_update()
     for(unsigned port=0;port<2;++port)
     {
         unsigned const kind=(m_usb_printer[port]->is_open()&&m_usb_printer[port]->is_ready())?1:
+            (port==0&&m_usb_ipp->exists())?3:
             ((ioport("USBTEST")->read()&(1U<<port))?2:0);
         u32 &status=m_isp_hc_regs32[0x15+port];
         if(kind!=m_isp_function[port].kind)
@@ -281,10 +282,12 @@ isp1161a1::reply alphasdana_state::isp1161_host_packet(
         auto &function=m_isp_function[port];
         if(!function.kind||function.address!=tx.address)continue;
         auto print=[this,port](u8 value)->bool {
+            if(m_isp_function[port].kind==3){m_usb_ipp->output(value);return true;}
             if(!m_usb_printer[port]->is_ready())return false;
             m_usb_printer[port]->output(value);return true;
         };
-        auto result=function.transfer(tx,out,in,length,print);
+        auto answer=[this](u8 *data,u16 size){return u16(m_usb_ipp->input(data,size));};
+        auto result=function.transfer(tx,out,in,length,print,answer);
         logerror("DANA_USB_HC_PACKET port=%u address=%u ep=%u pid=%u bytes=%u result=%u actual=%u\n",
             port+1,tx.address,tx.endpoint,unsigned(tx.direction),length,unsigned(result.status),result.size);
         return result;

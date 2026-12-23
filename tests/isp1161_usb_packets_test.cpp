@@ -53,6 +53,23 @@ void functions() {
  s=setup(0x40,0xf0,unsigned(handshake::nak),1);packet(pid::setup,0,0,false,8,s.data());packet(pid::in,0,0,true,0);
  CHECK(packet(pid::out,0,1,true,5,text.data()).status==handshake::nak);
  CHECK(packet(pid::out,0,1,true,5,text.data()).status==handshake::ack);
+ // IPP over USB: alternate setting 1 selects endpoints 3 and 4, which carry HTTP.
+ f.kind=3;f.reset();f.configuration=1;printed.clear();
+ std::vector<byte> reply;
+ auto answer=[&](byte *b,word n){n=word(std::min<std::size_t>(n,reply.size()));
+  std::copy_n(reply.begin(),n,b);reply.erase(reply.begin(),reply.begin()+n);return n;};
+ auto ipp=[&](pid p,byte ep,bool toggle,word n,byte const *out=nullptr) {
+  transaction tx{0,ep,p,false,false,toggle,64};return f.transfer(tx,out,data.data(),n,printer,answer);
+ };
+ CHECK(ipp(pid::out,3,false,5,text.data()).status==handshake::stall);
+ s=setup(1,11,2,0);ipp(pid::setup,0,false,8,s.data());CHECK(ipp(pid::in,0,true,0).status==handshake::stall);
+ s=setup(1,11,1,0);ipp(pid::setup,0,false,8,s.data());CHECK(ipp(pid::in,0,true,0).status==handshake::ack);
+ CHECK(f.alternate==1);
+ CHECK(ipp(pid::out,1,false,5,text.data()).status==handshake::stall);
+ CHECK(ipp(pid::out,3,false,5,text.data()).size==5&&printed.size()==5);
+ CHECK(ipp(pid::in,4,false,64).status==handshake::nak);
+ reply.assign(70,'x');
+ CHECK(ipp(pid::in,4,false,64).size==64);CHECK(ipp(pid::in,4,true,64).size==6);
  f.kind=0;CHECK(packet(pid::in,0,1,false,8).status==handshake::timeout);
 }
 void endpoints() {
