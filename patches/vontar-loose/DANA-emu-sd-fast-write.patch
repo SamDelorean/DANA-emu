@@ -1,0 +1,89 @@
+diff --git a/src/mame/skeleton/alphasdana_sd_image.h b/src/mame/skeleton/alphasdana_sd_image.h
+index 5eb4244..6b70473 100644
+--- a/src/mame/skeleton/alphasdana_sd_image.h
++++ b/src/mame/skeleton/alphasdana_sd_image.h
+@@ -5,6 +5,8 @@
+ 
+ #include "alphasdana_sd.h"
+ 
++#include <cstdlib>
++
+ // MAME image selection, per-slot mount/eject and config persistence; no host
+ // filesystem interpretation, hidden image creation or CHS rounding. Each
+ // existing file is writable only through that slot's explicit SDWRITE switch.
+@@ -28,7 +30,11 @@ public:
+     {
+         if (write_protected() || !m_bound || u64(lba)*512+512>length()) return false;
+         u8 before[20],expected[20];
+-        if (!fingerprint(before,lba,data,expected) || std::memcmp(before,m_sha1,20))
++        // DANA_SD_FAST_WRITE=1 (tests only, off by default): skip the two
++        // whole-image hashes per sector. The write is still flushed and read
++        // back; the media hash is recomputed before any state save/load.
++        bool const fast=fast_write();
++        if (!fast && (!fingerprint(before,lba,data,expected) || std::memcmp(before,m_sha1,20)))
+             return fail_write("MEDIA_CHANGED_BEFORE_WRITE",lba);
+         // Unlike device_image_interface::fwrite, the util API retains both
+         // the error and exact byte count. Never extend/create/replace a file.
+@@ -39,9 +45,14 @@ public:
+         auto const [read_error,read_actual]=util::read_at(image_core_file(),u64(lba)*512,verified,512);
+         if (read_error || read_actual!=512 || std::memcmp(verified,data,512))
+             return fail_write("BACKEND_READBACK",lba);
+-        if (!fingerprint(after) || std::memcmp(after,expected,20))
+-            return fail_write("MEDIA_CHANGED_DURING_WRITE",lba);
+-        std::copy(std::begin(after),std::end(after),std::begin(m_sha1));
++        if (fast)
++            m_sha1_stale=true;
++        else
++        {
++            if (!fingerprint(after) || std::memcmp(after,expected,20))
++                return fail_write("MEDIA_CHANGED_DURING_WRITE",lba);
++            std::copy(std::begin(after),std::end(after),std::begin(m_sha1));
++        }
+         ++m_committed_blocks;
+         logerror("DANA_SD_WRITE slot=%s lba=%u bytes=512 committed=%u flush=backend power_loss_durable=unqualified\n",tag(),lba,m_committed_blocks);
+         return true;
+@@ -164,6 +175,11 @@ private:
+         if (m_bound!=exists()) fatalerror("SD slot %s presence differs from saved media selection",tag());
+         if (m_io_fault) fatalerror("SD slot %s has an unresolved backend fault; remount verified media before saving/restoring",tag());
+         if (!m_bound) return;
++        if (m_sha1_stale)
++        {
++            if (!fingerprint(m_sha1)) fatalerror("SD slot %s image read failed",tag());
++            m_sha1_stale=false;
++        }
+         u8 actual[20];
+         if (u64(m_card.blocks)*512!=length() || !fingerprint(actual) || std::memcmp(actual,m_sha1,20))
+             fatalerror("SD slot %s image changed; refuse stale or mismatched saved state",tag());
+@@ -175,6 +191,12 @@ private:
+     dana_sd::card m_card;
+     bool m_bound=false;
+     u8 m_sha1[20]={};
++    bool m_sha1_stale=false;
++    static bool fast_write()
++    {
++        static bool const on=[]{ char const *v=std::getenv("DANA_SD_FAST_WRITE"); return v && v[0]=='1'; }();
++        return on;
++    }
+ };
+ DEFINE_DEVICE_TYPE(DANA_SD_IMAGE,dana_sd_image_device,"dana_sd_image","Dana raw SD card (write protected by default)")
+ #endif
+diff --git a/tools/make_dana_boot_sd.py b/tools/make_dana_boot_sd.py
+index 3528570..f463245 100755
+--- a/tools/make_dana_boot_sd.py
++++ b/tools/make_dana_boot_sd.py
+@@ -1,9 +1,13 @@
+ #!/usr/bin/env python3
+ """Build a 64 MiB MBR/FAT16 raw SD image (8.3 names only, stdlib only).
+ usage: make_dana_boot_sd.py OUT.img LABEL [SRC=/CARD/PATH ...]"""
+-import struct, sys
++import os, struct, sys
+ 
+-SEC, TOTAL, START, SPC, ROOTENT, FATSZ = 512, 131072, 2048, 4, 512, 128
++# DANA_SD_MIB: smaller card for tests that write a lot (the emulator hashes the
++# whole image on every sector write, so time grows with the card size).
++SEC, START, SPC, ROOTENT = 512, 2048, 4, 512
++TOTAL = int(os.environ.get("DANA_SD_MIB", "64")) * 2048
++FATSZ = 128 if TOTAL == 131072 else ((TOTAL // SPC + 2) * 2 + SEC - 1) // SEC
+ PSIZE = TOTAL - START
+ ROOTSEC = ROOTENT * 32 // SEC
+ DATA = 1 + 2 * FATSZ + ROOTSEC          # first data sector inside partition

@@ -1,0 +1,221 @@
+diff --git a/src/mame/skeleton/alphasdana_sd_image.h b/src/mame/skeleton/alphasdana_sd_image.h
+index 5eb4244..109266a 100644
+--- a/src/mame/skeleton/alphasdana_sd_image.h
++++ b/src/mame/skeleton/alphasdana_sd_image.h
+@@ -5,6 +5,9 @@
+ 
+ #include "alphasdana_sd.h"
+ 
++#include <array>
++#include <vector>
++
+ // MAME image selection, per-slot mount/eject and config persistence; no host
+ // filesystem interpretation, hidden image creation or CHS rounding. Each
+ // existing file is writable only through that slot's explicit SDWRITE switch.
+@@ -27,21 +30,27 @@ public:
+     bool write_sector(u32 lba,const u8 *data)
+     {
+         if (write_protected() || !m_bound || u64(lba)*512+512>length()) return false;
+-        u8 before[20],expected[20];
+-        if (!fingerprint(before,lba,data,expected) || std::memcmp(before,m_sha1,20))
++        // Host-side guard only (a real card has nothing like it): the 64 KiB
++        // chunk holding the sector must still match its recorded hash before
++        // the write and must hash exactly as predicted after it. The
++        // whole-image hash used by saved states is recomputed lazily.
++        u32 const index=u32(u64(lba)*512/CHUNK);
++        hash_t before,expected,after;
++        if (!chunk_hash(index,before,lba,data,&expected) || before!=m_chunks[index])
+             return fail_write("MEDIA_CHANGED_BEFORE_WRITE",lba);
+         // Unlike device_image_interface::fwrite, the util API retains both
+         // the error and exact byte count. Never extend/create/replace a file.
+         auto const [error,actual]=util::write_at(image_core_file(),u64(lba)*512,data,512);
+         if (error || actual!=512) return fail_write("BACKEND_WRITE_OR_SHORT_WRITE",lba);
+         if (image_core_file().flush()) return fail_write("BACKEND_FLUSH",lba);
+-        u8 verified[512],after[20];
++        u8 verified[512];
+         auto const [read_error,read_actual]=util::read_at(image_core_file(),u64(lba)*512,verified,512);
+         if (read_error || read_actual!=512 || std::memcmp(verified,data,512))
+             return fail_write("BACKEND_READBACK",lba);
+-        if (!fingerprint(after) || std::memcmp(after,expected,20))
++        if (!chunk_hash(index,after) || after!=expected)
+             return fail_write("MEDIA_CHANGED_DURING_WRITE",lba);
+-        std::copy(std::begin(after),std::end(after),std::begin(m_sha1));
++        m_chunks[index]=after;
++        m_sha1_stale=true;
+         ++m_committed_blocks;
+         logerror("DANA_SD_WRITE slot=%s lba=%u bytes=512 committed=%u flush=backend power_loss_durable=unqualified\n",tag(),lba,m_committed_blocks);
+         return true;
+@@ -85,8 +94,9 @@ protected:
+             return {image_error::INVALIDIMAGE,"Select a raw SD sector image, not CHD, firmware or a RAM guest"};
+         // Read the whole original with bounded memory; do not trust filename,
+         // timestamps or the first sector as saved-state media identity.
+-        if (!fingerprint(m_sha1))
++        if (!fingerprint(m_sha1,&m_chunks))
+             return {image_error::INVALIDIMAGE,"Short or failed SD image read"};
++        m_sha1_stale=false;
+         m_bound=true; m_io_fault=false; m_committed_blocks=0;
+         bool const power=m_card.powered, selected=m_card.selected;
+         m_card=dana_sd::card{}; m_card.blocks=bytes/512;
+@@ -105,10 +115,13 @@ protected:
+             logerror("DANA_SD_EJECT_FLUSH_ERROR slot=%s\n",tag());
+         bool const power=m_card.powered, selected=m_card.selected;
+         m_card=dana_sd::card{}; m_card.power(power); m_card.select(selected);
+-        m_bound=false; m_io_fault=false; std::fill(std::begin(m_sha1),std::end(m_sha1),0);
++        m_bound=false; m_io_fault=false; m_sha1_stale=false;
++        std::fill(std::begin(m_sha1),std::end(m_sha1),0); m_chunks.clear();
+         logerror("DANA_SD_EJECT slot=%s\n",tag());
+     }
+ private:
++    static constexpr u32 CHUNK=65536;
++    using hash_t=std::array<u8,20>;
+     bool fail_write(const char *reason,u32 lba)
+     {
+         // A failed in-place write might have changed part of a sector. Do not
+@@ -117,56 +130,97 @@ private:
+         logerror("DANA_SD_WRITE_ERROR slot=%s lba=%u reason=%s quarantine=1\n",tag(),lba,reason);
+         return false;
+     }
+-    bool fingerprint(u8 *result,u32 replacement_lba=~u32(0),const u8 *replacement=nullptr,u8 *predicted=nullptr)
++    static hash_t digest(util::sha1_creator &creator)
++    {
++        auto const value=creator.finish();
++        hash_t out;
++        std::copy(std::begin(value.m_raw),std::end(value.m_raw),out.begin());
++        return out;
++    }
++    // Hash one 64 KiB chunk (the last one may be shorter). With a replacement
++    // sector, also predict the chunk's hash once that sector is written.
++    bool chunk_hash(u32 index,hash_t &result,u32 replacement_lba=~u32(0),const u8 *replacement=nullptr,hash_t *predicted=nullptr)
++    {
++        u64 const position=u64(index)*CHUNK;
++        if (position>=length()) return false;
++        u32 const count=u32(std::min<u64>(length()-position,CHUNK));
++        std::array<u8,CHUNK> chunk;
++        auto const [error,actual]=util::read_at(image_core_file(),position,chunk.data(),count);
++        if (error || actual!=count) return false;
++        util::sha1_creator hash;
++        hash.append(chunk.data(),count);
++        result=digest(hash);
++        if (predicted)
++        {
++            u64 const offset=u64(replacement_lba)*512;
++            if (!replacement || offset<position || offset+512>position+count) return false;
++            std::copy_n(replacement,512,chunk.data()+(offset-position));
++            util::sha1_creator changed;
++            changed.append(chunk.data(),count);
++            *predicted=digest(changed);
++        }
++        return true;
++    }
++    // One pass over the image: whole-image SHA1 (saved-state identity) and,
++    // optionally, the per-chunk hashes.
++    bool fingerprint(u8 *result,std::vector<hash_t> *chunks=nullptr)
+     {
+-        util::sha1_creator hash,changed;
+-        std::array<u8,65536> chunk;
+-        u64 remaining=length(),position=0;
++        util::sha1_creator hash;
++        std::array<u8,CHUNK> chunk;
++        u64 remaining=length();
+         if (fseek(0,SEEK_SET)) return false;
++        if (chunks) chunks->clear();
+         while (remaining)
+         {
+             u32 const count=u32(std::min<u64>(remaining,chunk.size()));
+             if (fread(chunk.data(),count)!=count) return false;
+             hash.append(chunk.data(),count);
+-            if (predicted)
++            if (chunks)
+             {
+-                u64 const offset=u64(replacement_lba)*512;
+-                if (replacement && offset>=position && offset+512<=position+count)
+-                    std::copy_n(replacement,512,chunk.data()+(offset-position));
+-                changed.append(chunk.data(),count);
++                util::sha1_creator piece;
++                piece.append(chunk.data(),count);
++                chunks->push_back(digest(piece));
+             }
+-            remaining-=count; position+=count;
+-        }
+-        auto const value=hash.finish();
+-        std::copy(std::begin(value.m_raw),std::end(value.m_raw),result);
+-        if (predicted)
+-        {
+-            auto const modified=changed.finish();
+-            std::copy(std::begin(modified.m_raw),std::end(modified.m_raw),predicted);
++            remaining-=count;
+         }
++        hash_t const value=digest(hash);
++        std::copy(value.begin(),value.end(),result);
+         return true;
+     }
+     void before_save()
+     {
+-        check_media();
++        check_media(false);
+         m_saved_writable=m_bound && !write_protected();
+     }
+     void after_load()
+     {
+         // Configuration is saved by MAME separately. A state must never
+         // silently enable writes or replay a completed block against old media.
+-        check_media();
++        check_media(true);
+         if (m_saved_writable!=(m_bound && !write_protected()))
+             fatalerror("SD slot %s write protection differs from saved state",tag());
+     }
+-    void check_media()
++    void check_media(bool loading)
+     {
+         if (m_bound!=exists()) fatalerror("SD slot %s presence differs from saved media selection",tag());
+         if (m_io_fault) fatalerror("SD slot %s has an unresolved backend fault; remount verified media before saving/restoring",tag());
+         if (!m_bound) return;
+         u8 actual[20];
+-        if (u64(m_card.blocks)*512!=length() || !fingerprint(actual) || std::memcmp(actual,m_sha1,20))
++        std::vector<hash_t> chunks;
++        if (u64(m_card.blocks)*512!=length() || !fingerprint(actual,&chunks))
++            fatalerror("SD slot %s image read failed or size changed",tag());
++        if (!loading)
++        {
++            // Every chunk must still be what this session wrote or mounted.
++            if (chunks!=m_chunks)
++                fatalerror("SD slot %s image changed outside the emulator; refuse to save state",tag());
++            if (m_sha1_stale) std::copy(std::begin(actual),std::end(actual),std::begin(m_sha1));
++        }
++        // On load m_sha1 comes from the state, which was fresh when saved.
++        if (std::memcmp(actual,m_sha1,20))
+             fatalerror("SD slot %s image changed; refuse stale or mismatched saved state",tag());
++        m_chunks=std::move(chunks);
++        m_sha1_stale=false;
+     }
+     required_ioport m_write_access;
+     unsigned m_slot=0;
+@@ -175,6 +229,8 @@ private:
+     dana_sd::card m_card;
+     bool m_bound=false;
+     u8 m_sha1[20]={};
++    bool m_sha1_stale=false;
++    std::vector<hash_t> m_chunks;
+ };
+ DEFINE_DEVICE_TYPE(DANA_SD_IMAGE,dana_sd_image_device,"dana_sd_image","Dana raw SD card (write protected by default)")
+ #endif
+diff --git a/tools/make_dana_boot_sd.py b/tools/make_dana_boot_sd.py
+index 3528570..687d368 100755
+--- a/tools/make_dana_boot_sd.py
++++ b/tools/make_dana_boot_sd.py
+@@ -1,9 +1,13 @@
+ #!/usr/bin/env python3
+ """Build a 64 MiB MBR/FAT16 raw SD image (8.3 names only, stdlib only).
+ usage: make_dana_boot_sd.py OUT.img LABEL [SRC=/CARD/PATH ...]"""
+-import struct, sys
++import os, struct, sys
+ 
+-SEC, TOTAL, START, SPC, ROOTENT, FATSZ = 512, 131072, 2048, 4, 512, 128
++# DANA_SD_MIB: card size in MiB (default 64). A smaller card makes test images
++# quicker to build, copy and check; it no longer affects SD write speed.
++SEC, START, SPC, ROOTENT = 512, 2048, 4, 512
++TOTAL = int(os.environ.get("DANA_SD_MIB", "64")) * 2048
++FATSZ = 128 if TOTAL == 131072 else ((TOTAL // SPC + 2) * 2 + SEC - 1) // SEC
+ PSIZE = TOTAL - START
+ ROOTSEC = ROOTENT * 32 // SEC
+ DATA = 1 + 2 * FATSZ + ROOTSEC          # first data sector inside partition
