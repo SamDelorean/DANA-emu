@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Dana test bench
+Comment=AlphaSmart Dana emulator launcher (Palm UK1.5, EmuTOS, bootstrap, SD images)
+Exec=@ROOT@/dana-bench-launcher
+Terminal=false
+Categories=Development;Emulator;

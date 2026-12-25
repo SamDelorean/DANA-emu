@@ -1,0 +1,6 @@
+#!/bin/sh
+# Launch the Dana test bench GTK window.
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export DANA_BENCH_ROOT="$ROOT"
+cd "$ROOT/tools" || exit 1
+exec python3 -c "import sys; sys.path.insert(0, '.'); from dana_bench.frontend import main; sys.exit(main())"
